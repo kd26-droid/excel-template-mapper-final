@@ -25,7 +25,7 @@ from .provider_credentials import (
 )
 from .views import get_session_consistent, save_session, apply_column_mappings, read_session_grid, write_session_grid
 
-from .services.provider_errors import compare_specs, description_match_percent, manufacturer_agrees
+from .services.provider_errors import compare_specs, description_match_percent, manufacturer_agrees, packaging_for_mpn
 
 logger = logging.getLogger(__name__)
 
@@ -1700,7 +1700,8 @@ def mpn_validate_warm(request):
         mouser = _mouser_client_for_request(request)
         element14 = _element14_client_for_request(request)
 
-        from .models import GlobalMpnCache, ProviderMpnCache
+        from .models import (GlobalMpnCache, ProviderMpnCache, is_current_digikey_result,
+                             is_current_provider_result)
         remaining = unique[offset:]
         digikey_cached = GlobalMpnCache.get_cached_results(
             [client.normalize_mpn(raw) for raw, _ in remaining],
@@ -1708,6 +1709,8 @@ def mpn_validate_warm(request):
             lang=client.lang,
             currency=client.currency,
         ) if 'digikey' in selected_providers else {}
+        # A result cached before packaging and media were kept is fetched again.
+        digikey_cached = {k: v for k, v in (digikey_cached or {}).items() if is_current_digikey_result(v)}
         mouser_cache_keys = {
             mouser.normalize_mpn(raw): f"mouser:mpn:{mouser.normalize_mpn(raw)}"
             for raw, _ in remaining if mouser.normalize_mpn(raw)
@@ -1724,17 +1727,21 @@ def mpn_validate_warm(request):
         element14_persistent = ProviderMpnCache.get_cached_results(
             'element14', element14_cache_keys.keys(), element14.store_id
         ) if 'element14' in selected_providers and element14.api_key else {}
+        mouser_persistent = {k: v for k, v in mouser_persistent.items() if is_current_provider_result(v)}
+        element14_persistent = {k: v for k, v in element14_persistent.items() if is_current_provider_result(v)}
         timings_ms['cache_inspection'] = round((time.perf_counter() - cache_check_started) * 1000, 1)
 
         fresh_mouser_store = {
             normalized: result for normalized, result in mouser_store.items()
-            if normalized in mouser_persistent
-            or mouser_cache_keys.get(normalized) in mouser_cached_keys
+            if is_current_provider_result(result) and (
+                normalized in mouser_persistent
+                or mouser_cache_keys.get(normalized) in mouser_cached_keys)
         }
         fresh_element14_store = {
             normalized: result for normalized, result in element14_store.items()
-            if normalized in element14_persistent
-            or element14_cache_keys.get(normalized) in element14_cached_keys
+            if is_current_provider_result(result) and (
+                normalized in element14_persistent
+                or element14_cache_keys.get(normalized) in element14_cached_keys)
         }
         stores_pruned = (
             len(fresh_mouser_store) != len(mouser_store)
@@ -2260,6 +2267,8 @@ def mpn_validate(request):
                 # "Voltage(DC)") and sometimes disagree on the value, so merging
                 # them would either duplicate every spec or silently pick a winner.
                 validation_columns.append('DigiKey Specifications')
+                validation_columns.append('DigiKey Packaging')
+                validation_columns.append('DigiKey Media')
 
         # Keyed off the provider being selected, not off it having returned
         # something — the same rule Digi-Key uses above. Gating on results meant a
@@ -2274,6 +2283,8 @@ def mpn_validate(request):
             if has_valid_mouser_results:
                 mouser_columns.append('Mouser Category')
                 mouser_columns.append('Mouser Specifications')
+                mouser_columns.append('Mouser Packaging')
+                mouser_columns.append('Mouser Media')
             validation_columns.extend(mouser_columns)
             logger.info(f"📊 MOUSER_VALIDATION_COLUMNS: Adding {len(mouser_columns)} Mouser columns: {mouser_columns}")
 
@@ -2286,6 +2297,8 @@ def mpn_validate(request):
             if has_valid_element14_results:
                 element14_columns.append('Element14 Category')
                 element14_columns.append('Element14 Specifications')
+                element14_columns.append('Element14 Packaging')
+                element14_columns.append('Element14 Media')
             validation_columns.extend(element14_columns)
             logger.info(f"ELEMENT14_VALIDATION_COLUMNS: Adding {len(element14_columns)} Element14 columns: {element14_columns}")
 
@@ -2318,6 +2331,12 @@ def mpn_validate(request):
                 'Mouser Category', 'Mouser Canonical MPN', 'MPNR'),
             'Element14 Specifications': (
                 'Element14 Category', 'Element14 Canonical MPN', 'Element14 Part Number'),
+            'DigiKey Packaging': ('DigiKey Specifications', 'DigiKey Category', 'DigiKey Canonical MPN'),
+            'DigiKey Media': ('DigiKey Packaging', 'DigiKey Specifications', 'DigiKey Category'),
+            'Mouser Packaging': ('Mouser Specifications', 'Mouser Category', 'Mouser Canonical MPN'),
+            'Mouser Media': ('Mouser Packaging', 'Mouser Specifications', 'Mouser Category'),
+            'Element14 Packaging': ('Element14 Specifications', 'Element14 Category', 'Element14 Canonical MPN'),
+            'Element14 Media': ('Element14 Packaging', 'Element14 Specifications', 'Element14 Category'),
         }
 
         # Add columns if they do not exist
@@ -2448,6 +2467,13 @@ def mpn_validate(request):
                 score = description_match_percent(
                     sheet_value(description_idx), provider_description)
                 put('Description Match %', '' if score is None else '%d%%' % score)
+
+            # Blank for a part the provider did not find: there is no listing
+            # whose packs or documents could be said to match the MPN.
+            put('Packaging', packaging_for_mpn(
+                (result or {}).get('packs'),
+                sheet_value(headers.index(mpn_header)) if mpn_header in headers else ''))
+            put('Media', str((result or {}).get('media') or ''))
 
             put('Manufacturer', provider_manufacturer)
             if validate_manufacturer:

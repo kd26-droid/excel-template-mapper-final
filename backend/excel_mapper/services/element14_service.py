@@ -8,7 +8,7 @@ import re
 import requests
 from django.core.cache import cache
 
-from .provider_errors import ProviderUnavailable, classify_http_failure, format_provider_specs, ELEMENT14_NON_SPEC_LABELS
+from .provider_errors import ProviderUnavailable, classify_http_failure, format_provider_specs, pack_entry, ELEMENT14_NON_SPEC_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -94,18 +94,18 @@ class Element14Client:
 
         mpn_norm = self.normalize_mpn(mpn)
         cache_key = f"element14:mpn:{self.store_id}:{mpn_norm}"
-        from ..models import ProviderMpnCache
+        from ..models import ProviderMpnCache, is_current_provider_result
         persistent = ProviderMpnCache.get_cached_result('element14', mpn_norm, self.store_id)
             # A cached answer from before specs were collected cannot answer
             # the question now being asked, so it is a miss, not a hit. Re-fetched
             # once per MPN as each is next used, rather than wiping the cache and
             # paying for every part again at once.
-        if persistent is not None and 'specs' in persistent:
+        if is_current_provider_result(persistent):
             cache.set(cache_key, persistent, timeout=60 * 60 * 24)
             return persistent
 
         cached = cache.get(cache_key)
-        if cached and 'specs' in cached:
+        if is_current_provider_result(cached):
             ProviderMpnCache.store_result('element14', mpn_norm, cached, self.store_id)
             return cached
 
@@ -145,6 +145,19 @@ class Element14Client:
             or None
         )
 
+        # Element14 lists each pack as its own SKU ("4164089" cut tape,
+        # "4155078" full reel), saying which in unitOfMeasure.
+        same_mpn = [
+            product for product in products
+            if self.normalize_mpn(product.get('translatedManufacturerPartNumber')
+                                  or product.get('manufacturerPartNumber') or '') == mpn_norm
+        ] if valid else []
+        attribute_values = {
+            str(attribute.get('attributeLabel') or '').strip().lower(): attribute.get('attributeValue')
+            for attribute in first.get('attributes') or []
+        }
+        datasheets = first.get('datasheets') or []
+
         res = {
             'valid': valid,
             'canonical_mpn': canonical if valid else None,
@@ -171,6 +184,29 @@ class Element14Client:
                 if str(attribute.get('attributeLabel') or '').strip().lower()
                 not in ELEMENT14_NON_SPEC_LABELS
             ),
+            # One SKU per pack, each with its own prices. The India store
+            # prices in rupees; the API does not name the currency.
+            'packs': [
+                pack_entry(
+                    product.get('translatedManufacturerPartNumber') or product.get('manufacturerPartNumber'),
+                    [match.group(1)],
+                    product.get('translatedMinimumOrderQuality'),
+                    [[step.get('from'), step.get('cost')] for step in product.get('prices') or []],
+                    'INR' if str(self.store_id).startswith('in.') else '',
+                )
+                for product in same_mpn
+                for match in [re.search(r'SUPPLIED (?:ON|IN|AS) ([^)]+)',
+                                        str(product.get('unitOfMeasure') or ''), re.I)]
+                if match
+            ],
+            'media': format_provider_specs([
+                ('Datasheet', (datasheets[0] or {}).get('url') if datasheets else ''),
+                ('RoHS', first.get('rohsStatusCode')),
+                ('MSL', attribute_values.get('msl')),
+                ('ECCN', attribute_values.get('useccn')),
+                ('Tariff code', attribute_values.get('tariffcode')),
+                ('SVHC', attribute_values.get('svhc')),
+            ]) if valid else '',
         }
         cache.set(cache_key, res, timeout=60 * 60 * 24)
         ProviderMpnCache.store_result('element14', mpn_norm, res, self.store_id)
