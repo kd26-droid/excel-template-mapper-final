@@ -110,12 +110,8 @@ def _factwise_url_candidates(api_url):
             break
 
 
-def _validate_with_factwise(*, api_url, enterprise_id, entity_id, token):
-    path = (
-        f"/enterprises/{enterprise_id}/entities"
-        if enterprise_id
-        else "/organization/entity/"
-    )
+def _factwise_get(api_url, path, token):
+    """GET ``path`` from FactWise with the caller's token, trying local-docker host names."""
     response = None
     last_error = None
     for base_url in _factwise_url_candidates(api_url):
@@ -141,11 +137,38 @@ def _validate_with_factwise(*, api_url, enterprise_id, entity_id, token):
             f"FactWise identity verification failed ({response.status_code})."
         )
     try:
-        payload = response.json()
+        return response.json()
     except ValueError as exc:
         raise BomPatternIdentityError(
             "FactWise returned an invalid identity response."
         ) from exc
+
+
+def _identity_from_factwise_session(api_url, token):
+    """(enterprise_id, user_id) of the signed-in user, as FactWise itself reports them.
+
+    FactWise 4.0 resolves a token's ``sub`` to a user in its own database, so its
+    tokens need not carry the ``extension_*`` claims the 3.0 tokens did. Asking
+    FactWise who the token belongs to is the verified answer in either case: it
+    has already checked the signature, expiry and that the account is active.
+    """
+    payload = _factwise_get(api_url, "/me/session", token)
+    if not isinstance(payload, dict):
+        return "", ""
+    if payload.get("has_membership") is False:
+        raise BomPatternIdentityError(
+            "The signed-in FactWise user has no active membership."
+        )
+    return _clean(payload.get("enterprise_id")), _clean(payload.get("user_id"))
+
+
+def _validate_with_factwise(*, api_url, enterprise_id, entity_id, token):
+    path = (
+        f"/enterprises/{enterprise_id}/entities"
+        if enterprise_id
+        else "/organization/entity/"
+    )
+    payload = _factwise_get(api_url, path, token)
     entity_ids = _entity_ids(payload)
     if entity_id in entity_ids:
         return entity_id
@@ -177,6 +200,9 @@ def resolve_bom_pattern_actor(request, *, required=False):
 
     api_url = _validated_api_url(api_url_header)
     token_enterprise_id, user_id, expires_at = _token_identity(token)
+    if not user_id:
+        session_enterprise_id, user_id = _identity_from_factwise_session(api_url, token)
+        token_enterprise_id = token_enterprise_id or session_enterprise_id
     enterprise_id = enterprise_header or token_enterprise_id
     if not user_id:
         raise BomPatternIdentityError(
