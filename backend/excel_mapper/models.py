@@ -547,9 +547,21 @@ def is_current_digikey_result(entry):
     blank and its MFR Valid with nothing to compare. Re-fetched once per MPN as
     each is next used, rather than wiping the cache and paying for every part.
     """
-    if not isinstance(entry, dict) or 'specs' not in entry:
+    if not is_current_provider_result(entry):
         return False
     return not entry.get('valid') or 'manufacturer' in entry
+
+
+def is_current_provider_result(entry):
+    """Whether a cached result from any provider answers what validation now asks.
+
+    A found part cached before packaging and media were kept is a miss, so it is
+    re-fetched once when next used. A part the provider did not find has neither,
+    so its cached answer still holds and costs nothing to keep.
+    """
+    if not isinstance(entry, dict) or 'specs' not in entry:
+        return False
+    return not entry.get('valid') or 'packs' in entry
 
 
 class GlobalMpnCache(models.Model):

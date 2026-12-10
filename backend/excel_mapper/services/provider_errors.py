@@ -5,6 +5,7 @@ clean run: every lookup failed, the columns came back blank, and the parts were
 reported as simply "not checked". Distinguishing the two lets validation say
 which provider was unreachable and why.
 """
+import re
 
 
 class ProviderUnavailable(Exception):
@@ -102,6 +103,101 @@ def format_provider_specs(pairs):
         seen.add(key)
         out.append('%s: %s' % (name, value))
     return '; '.join(out)
+
+
+# --- packaging ----------------------------------------------------------------
+# Each provider names the same packs its own way: Digi-Key "Tape & Reel (TR)",
+# Mouser "Reel", Element14 "EACH (SUPPLIED ON FULL REEL)". Checked in this order
+# so the specific names win over the plain "reel" inside them.
+_PACKAGING_NAMES = (
+    ('digi-reel', 'Digi-Reel'),
+    ('mousereel', 'MouseReel'),
+    ('cut tape', 'Cut Tape'),
+    ('reel', 'Tape & Reel'),
+    ('tube', 'Tube'),
+    ('tray', 'Tray'),
+    ('bulk', 'Bulk'),
+)
+
+
+def pack_label(name):
+    """One provider's pack name in the shared wording ("Reel" -> "Tape & Reel")."""
+    text = str(name or '').strip()
+    if not text:
+        return ''
+    lowered = text.lower()
+    return next((label for key, label in _PACKAGING_NAMES if key in lowered),
+                re.sub(r'\s*\([^)]*\)', '', text).strip() or text)
+
+
+_CURRENCY_SYMBOLS = {'INR': '\u20b9', 'USD': '$', 'EUR': '\u20ac', 'GBP': '\u00a3'}
+
+
+def _money(amount, currency):
+    try:
+        amount = float(amount)
+    except (TypeError, ValueError):
+        return ''
+    number = ('%.2f' % amount) if amount >= 1 else ('%.4g' % amount)
+    symbol = _CURRENCY_SYMBOLS.get(str(currency or '').upper())
+    return symbol + number if symbol else ('%s %s' % (currency, number)).strip()
+
+
+def pack_entry(mpn, names, minimum=None, prices=None, currency=''):
+    """One listing as stored: its MPN, packs, minimum order and price steps.
+
+    `prices` is [[from quantity, unit price], ...] in the order the provider
+    gives them; nothing is dropped, the user asked for every step.
+    """
+    return {
+        'mpn': str(mpn or ''),
+        'packs': [label for label in (pack_label(name) for name in names or []) if label],
+        'min': minimum,
+        'prices': [[quantity, price] for quantity, price in prices or []
+                   if quantity is not None and price is not None],
+        'currency': str(currency or ''),
+    }
+
+
+def _squash_mpn(value):
+    return re.sub(r'[\s\-_]', '', str(value or '')).lower()
+
+
+def packaging_for_mpn(entries, mpn):
+    """The packs, minimums and prices of the listing that is exactly this row's MPN.
+
+    Validation treats STM32C011F6P7TR and STM32C011F6P7 as one part, but they
+    are sold differently (reel vs tube), so when a listing is spelt exactly like
+    the row only it is shown. When none is, the provider only lists the part
+    under a spelling validation accepted, and those listings are shown.
+
+    `Tape & Reel (min 2500): 2500+ \u20b99.76, 5000+ \u20b99.45 | Cut Tape (min 1): ...`
+    """
+    entries = [entry for entry in entries or [] if isinstance(entry, dict) and entry.get('packs')]
+    exact = [entry for entry in entries if _squash_mpn(entry.get('mpn')) == _squash_mpn(mpn)]
+    chosen = exact or entries
+    # A second listing of the same packs with no prices (a marketplace or
+    # reel-only copy) adds nothing next to one that has them.
+    priced_packs = {pack for entry in chosen if entry.get('prices') for pack in entry['packs']}
+    chosen = [entry for entry in chosen
+              if entry.get('prices') or not set(entry['packs']) <= priced_packs]
+    parts = []
+    for entry in chosen:
+        head = ', '.join(dict.fromkeys(entry['packs']))
+        if entry.get('min'):
+            head += ' (min %s)' % entry['min']
+        steps = ', '.join('%s+ %s' % (quantity, _money(price, entry.get('currency')))
+                          for quantity, price in entry.get('prices') or [])
+        text = '%s: %s' % (head, steps) if steps else head
+        if text not in parts:
+            parts.append(text)
+    return '%s (matches MPN)' % ' | '.join(parts) if parts else ''
+
+
+def full_url(url):
+    """Digi-Key sends some datasheet links without a scheme ("//mm.digikey.com/...")."""
+    url = str(url or '').strip()
+    return 'https:' + url if url.startswith('//') else url
 
 
 # --- alternate comparison ---------------------------------------------------

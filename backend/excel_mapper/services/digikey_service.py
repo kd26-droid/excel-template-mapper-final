@@ -18,7 +18,7 @@ from django.utils import timezone
 from django.core.cache import cache
 
 from ..models import MpnOAuthToken
-from .provider_errors import format_provider_specs
+from .provider_errors import format_provider_specs, full_url, pack_entry
 
 logger = logging.getLogger(__name__)
 
@@ -576,7 +576,7 @@ class DigiKeyClient:
         # next used, rather than wiping the cache and paying for every part again.
         persistent_results = {
             mpn: entry for mpn, entry in (persistent_results or {}).items()
-            if isinstance(entry, dict) and 'specs' in entry
+            if is_current_digikey_result(entry)
         }
         results.update(persistent_results)
         cache_hits = len(persistent_results)
@@ -658,6 +658,35 @@ class DigiKeyClient:
                     for parameter in (matched_product or {}).get('Parameters') or []
                 )
 
+                # Every listing of this part with the packs it is sold in. The
+                # row picks the listing spelt exactly like its own MPN, since
+                # "XYZTR" and "XYZ" count as one part here but ship differently.
+                # Digi-Key prices each pack separately, so one entry per pack.
+                packs = [
+                    pack_entry(
+                        product.get('ManufacturerProductNumber'),
+                        [(variation.get('PackageType') or {}).get('Name')],
+                        variation.get('MinimumOrderQuantity'),
+                        [[step.get('BreakQuantity'), step.get('UnitPrice')]
+                         for step in variation.get('StandardPricing') or []],
+                        self.currency,
+                    )
+                    for source in ('ExactMatches', 'Products')
+                    for product in search_json.get(source) or []
+                    if self.normalize_mpn(product.get('ManufacturerProductNumber') or '') == mpn_norm
+                    for variation in product.get('ProductVariations') or []
+                ] if matched_product else []
+                # Documents and compliance, from the same search result.
+                classifications = (matched_product or {}).get('Classifications') or {}
+                product_media = format_provider_specs([
+                    ('Datasheet', full_url((matched_product or {}).get('DatasheetUrl'))),
+                    ('RoHS', classifications.get('RohsStatus')),
+                    ('REACH', classifications.get('ReachStatus')),
+                    ('MSL', ' '.join(str(classifications.get('MoistureSensitivityLevel') or '').split())),
+                    ('ECCN', classifications.get('ExportControlClassNumber')),
+                    ('HTSUS', classifications.get('HtsusCode')),
+                ])
+
                 if valid:
                     res = {
                         'valid': True,
@@ -668,6 +697,8 @@ class DigiKeyClient:
                         'category': category_info,
                         'description': product_description,
                         'specs': product_specs,
+                        'packs': packs,
+                        'media': product_media,
                         'manufacturer': str(
                             ((matched_product or {}).get('Manufacturer') or {}).get('Name')
                             or '').strip(),

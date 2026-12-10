@@ -7,7 +7,7 @@ import logging
 import requests
 from django.core.cache import cache
 
-from .provider_errors import ProviderUnavailable, classify_http_failure, format_provider_specs
+from .provider_errors import ProviderUnavailable, classify_http_failure, format_provider_specs, pack_entry
 
 logger = logging.getLogger(__name__)
 
@@ -77,20 +77,20 @@ class MouserClient:
             return None
 
         mpn_norm = self.normalize_mpn(mpn)
-        from ..models import ProviderMpnCache
+        from ..models import ProviderMpnCache, is_current_provider_result
         persistent = ProviderMpnCache.get_cached_result('mouser', mpn_norm)
             # A cached answer from before specs were collected cannot answer
             # the question now being asked, so it is a miss, not a hit. Re-fetched
             # once per MPN as each is next used, rather than wiping the cache and
             # paying for every part again at once.
-        if persistent is not None and 'specs' in persistent:
+        if is_current_provider_result(persistent):
             cache.set(f"mouser:mpn:{mpn_norm}", persistent, timeout=60 * 60 * 24)
             return persistent
 
         # Check cache first
         cache_key = f"mouser:mpn:{mpn_norm}"
         cached = cache.get(cache_key)
-        if cached and 'specs' in cached:
+        if is_current_provider_result(cached):
             ProviderMpnCache.store_result('mouser', mpn_norm, cached)
             logger.debug(f"💾 MOUSER_CACHE: HIT for {mpn_norm}")
             return cached
@@ -128,6 +128,14 @@ class MouserClient:
             # Valid match
             all_mpns = [p.get('ManufacturerPartNumber') for p in parts[:10] if p.get('ManufacturerPartNumber')]
 
+            # Mouser lists one MPN several times (its own stock and other
+            # vendors'), so the packs come from every listing of this exact MPN.
+            same_mpn = [p for p in parts if self.normalize_mpn(p.get('ManufacturerPartNumber', '')) == mpn_norm]
+            compliance = {
+                str(item.get('ComplianceName') or '').upper(): item.get('ComplianceValue')
+                for item in first_part.get('ProductCompliance') or []
+            }
+
             res = {
                 'valid': True,
                 'canonical_mpn': first_part.get('ManufacturerPartNumber'),
@@ -150,6 +158,27 @@ class MouserClient:
                     (attribute.get('AttributeName'), attribute.get('AttributeValue'))
                     for attribute in first_part.get('ProductAttributes') or []
                 ),
+                # Mouser prices a listing, not a pack: one price ladder covers
+                # every pack that listing offers.
+                'packs': [
+                    pack_entry(
+                        part.get('ManufacturerPartNumber'),
+                        [attribute.get('AttributeValue')
+                         for attribute in part.get('ProductAttributes') or []
+                         if attribute.get('AttributeName') == 'Packaging'],
+                        part.get('Min'),
+                        [[step.get('Quantity'), step.get('RawPrice')]
+                         for step in part.get('PriceBreaks') or []],
+                        next((step.get('Currency') for step in part.get('PriceBreaks') or []), ''),
+                    )
+                    for part in same_mpn
+                ],
+                'media': format_provider_specs([
+                    ('Datasheet', first_part.get('DataSheetUrl')),
+                    ('RoHS', first_part.get('ROHSStatus')),
+                    ('ECCN', compliance.get('ECCN')),
+                    ('HTSUS', compliance.get('USHTS')),
+                ]),
             }
             logger.debug(f"✅ MOUSER_VALIDATE: Valid MPN {mpn_norm} -> {res['canonical_mpn']}")
         else:
