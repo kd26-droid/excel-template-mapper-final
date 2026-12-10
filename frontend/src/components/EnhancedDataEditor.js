@@ -9024,7 +9024,7 @@ const EnhancedDataEditor = () => {
                               ) : / Media$/.test(String(col.field)) && /https?:\/\//.test(cellValue) ? (
                                 // Supplier media ("Datasheet: <url>; RoHS: ...") with each
                                 // link shown as its label, clickable, instead of a raw URL.
-                                <span style={{ whiteSpace: 'nowrap' }}>
+                                <span title={cellValue} style={{ display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: `${(columnWidths[col.field] || 180) - 28}px` }}>
                                   {cellValue.split('; ').map((part, i) => {
                                     const m = part.match(/^([^:]+):\s*(https?:\/\/\S+)$/);
                                     return (
